@@ -180,7 +180,7 @@ class SerialJobQueue:
     ) -> JobRecord:
         if priority > PRIORITY_LOCKOUT and is_damine_lockout_window(self._now_fn()):
             raise RuntimeError(
-                "다미네 마감 보호 구간(20:57:30~21:01:30 / 21:57:30~22:01:30)에는 "
+                "다미네 마감 보호 구간(20:55:00~21:01:30 / 21:55:00~22:01:30)에는 "
                 "일반 작업을 예약할 수 없습니다."
             )
         job_id = uuid.uuid4().hex[:12]

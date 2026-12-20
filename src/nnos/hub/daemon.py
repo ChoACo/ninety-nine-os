@@ -170,6 +170,9 @@ class HeadlessHubDaemon:
         self._damine_permission_retry_after: float = 0.0
         self._damine_mention_thread: threading.Thread | None = None
         self._damine_mention_retry_after: float = 0.0
+        self._active_gear_labels: dict[str, str] = {}
+        self._watchdog_thread: threading.Thread | None = None
+        self._janitor_thread: threading.Thread | None = None
         self._channel_session_lock_guard = threading.Lock()
         self._channel_session_locks: dict[tuple[str, str, str], threading.RLock] = {}
         self._session_watchdog_interval_sec: float = 3600.0
@@ -526,17 +529,26 @@ class HeadlessHubDaemon:
         gear = engine.pick_next_due_gear()
         if gear is None:
             return None
-        lock_key = self._gear_session_lock_key(store_id, getattr(gear, "gear_id", ""))
-        if lock_key is not None:
+        lock_keys = self._gear_session_lock_keys(store_id, gear)
+        acquired_locks: list[threading.RLock] = []
+        for lock_key in lock_keys:
             lock = self._get_channel_session_lock(*lock_key)
             if not lock.acquire(blocking=False):
+                for prev in reversed(acquired_locks):
+                    prev.release()
                 return None
-            try:
-                result = engine.run_gear(gear)
-            finally:
-                lock.release()
-        else:
+            acquired_locks.append(lock)
+        gear_label = str(getattr(gear, "label", "") or getattr(gear, "gear_id", "") or "")
+        with self._lock:
+            self._active_gear_labels[store_id] = gear_label
+        try:
             result = engine.run_gear(gear)
+        finally:
+            with self._lock:
+                if self._active_gear_labels.get(store_id) == gear_label:
+                    self._active_gear_labels.pop(store_id, None)
+            for lock in reversed(acquired_locks):
+                lock.release()
         payload = _serialize_clockwork_result(result)
         self._event_bus.publish("clockwork_finished", store_id, payload)
         if payload["changed_count"] > 0 or payload["mutated"]:
@@ -563,12 +575,24 @@ class HeadlessHubDaemon:
             return {"executed": False, "detail": "No gear available"}
         from contextlib import ExitStack
 
-        channel = "band" if getattr(gear, "uses_band_cdp", False) else "bunjang"
-        with ExitStack() as stack:
-            stack.enter_context(self._acquire_channel_session_lock(store_id, channel, "default"))
-            if channel == "band":
-                stack.enter_context(self._acquire_channel_session_lock(store_id, "band", "slot2"))
-            result = engine.run_gear(gear)
+        lock_keys = self._gear_session_lock_keys(store_id, gear)
+        if not lock_keys:
+            ch = "band" if getattr(gear, "uses_band_cdp", False) else "bunjang"
+            lock_keys = [(store_id, ch, "default")]
+        if getattr(gear, "uses_band_cdp", False) and (store_id, "band", "slot2") not in lock_keys:
+            lock_keys.append((store_id, "band", "slot2"))
+        gear_label = str(getattr(gear, "label", "") or getattr(gear, "gear_id", "") or "")
+        with self._lock:
+            self._active_gear_labels[store_id] = gear_label
+        try:
+            with ExitStack() as stack:
+                for lk in lock_keys:
+                    stack.enter_context(self._acquire_channel_session_lock(*lk))
+                result = engine.run_gear(gear)
+        finally:
+            with self._lock:
+                if self._active_gear_labels.get(store_id) == gear_label:
+                    self._active_gear_labels.pop(store_id, None)
         payload = _serialize_clockwork_result(result, executed=True)
         self._event_bus.publish("clockwork_finished", store_id, payload)
         if payload["changed_count"] > 0 or payload["mutated"]:
@@ -627,10 +651,15 @@ class HeadlessHubDaemon:
         with self._lock:
             engines_copy = dict(self._engines)
             probe_cache = dict(getattr(self, "_band_probe_cache", {}) or {})
+            active_labels = dict(getattr(self, "_active_gear_labels", {}) or {})
         stores_info: dict[str, Any] = {}
         band_session_alerts: list[dict[str, Any]] = []
         for store_id, engine in engines_copy.items():
-            info = dict(engine.telemetry_status())
+            active_lbl = active_labels.get(store_id, "")
+            try:
+                info = dict(engine.telemetry_status(active_gear_label=active_lbl))
+            except TypeError:
+                info = dict(engine.telemetry_status())
             cached_entry = probe_cache.get(store_id)
             if isinstance(cached_entry, tuple) and len(cached_entry) >= 2 and isinstance(cached_entry[1], list):
                 acct_list = list(cached_entry[1])
@@ -674,9 +703,13 @@ class HeadlessHubDaemon:
         """Return autonomous clockwork telemetry, registered gears, and recent activity."""
         with self._lock:
             engine = self._engines.get(store_id)
+            active_lbl = str(getattr(self, "_active_gear_labels", {}).get(store_id, "") or "")
         if engine is None:
             raise KeyError(f"Unknown store_id: {store_id}")
-        status = dict(engine.telemetry_status())
+        try:
+            status = dict(engine.telemetry_status(active_gear_label=active_lbl))
+        except TypeError:
+            status = dict(engine.telemetry_status())
         gears = [
             {
                 "gear_id": str(g.gear_id),
@@ -2425,10 +2458,33 @@ class HeadlessHubDaemon:
         interval_sec = 6 * 3600.0
         now_mono = time.monotonic()
         last = float(getattr(self, "_last_storage_janitor_mono", 0.0) or 0.0)
+        if last == 0.0 and (now_mono - self._started_at) < 180.0:
+            return None
         if last > 0.0 and (now_mono - last) < interval_sec:
             return None
-        self._last_storage_janitor_mono = now_mono
-        return self.run_storage_cleanup(dry_run=False)
+        with self._lock:
+            active = getattr(self, "_janitor_thread", None)
+            if active is not None and active.is_alive():
+                return None
+            self._last_storage_janitor_mono = now_mono
+
+            def _bg() -> None:
+                try:
+                    self.run_storage_cleanup(dry_run=False)
+                except Exception as exc:
+                    logger.warning("Storage janitor background run failed: %s", exc)
+                finally:
+                    with self._lock:
+                        self._janitor_thread = None
+
+            t = threading.Thread(
+                target=_bg,
+                name="nnos-storage-janitor",
+                daemon=True,
+            )
+            self._janitor_thread = t
+            t.start()
+        return {"started": True}
 
     def get_ai_usage_summary(self, store_id: str | None = None) -> dict[str, Any]:
         from nnos.ledger.ai_usage_summary import read_ai_usage_summary
@@ -5745,6 +5801,20 @@ class HeadlessHubDaemon:
             return (store_id, "band", "default")
         return None
 
+    @staticmethod
+    def _gear_session_lock_keys(store_id: str, gear: Any) -> list[tuple[str, str, str]]:
+        scope = str(getattr(gear, "channel_scope", "") or "").strip().lower()
+        gid = str(getattr(gear, "gear_id", "") or "").strip().lower()
+        keys: list[tuple[str, str, str]] = []
+        if scope == "both":
+            keys.append((store_id, "bunjang", "default"))
+            keys.append((store_id, "band", "default"))
+        elif scope == "band" or "band" in gid or bool(getattr(gear, "uses_band_cdp", False)):
+            keys.append((store_id, "band", "default"))
+        elif scope == "bunjang" or "bunjang" in gid:
+            keys.append((store_id, "bunjang", "default"))
+        return keys
+
     def _get_channel_session_lock(
         self,
         store_id: str,
@@ -6074,11 +6144,31 @@ class HeadlessHubDaemon:
         ):
             return False
 
-        self._session_watchdog_last_mono = now_mono
-        self.check_all_channel_sessions(
-            ensure_damine_permission_tab=True,
-            notify_on_logout=True,
-        )
+        with self._lock:
+            active = getattr(self, "_watchdog_thread", None)
+            if active is not None and active.is_alive():
+                return False
+            self._session_watchdog_last_mono = now_mono
+
+            def _bg() -> None:
+                try:
+                    self.check_all_channel_sessions(
+                        ensure_damine_permission_tab=True,
+                        notify_on_logout=True,
+                    )
+                except Exception as exc:
+                    logger.warning("Channel session watchdog background run failed: %s", exc)
+                finally:
+                    with self._lock:
+                        self._watchdog_thread = None
+
+            t = threading.Thread(
+                target=_bg,
+                name="nnos-session-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread = t
+            t.start()
         return True
 
     def _maybe_run_damine_2105_winner_mentions(self) -> bool:

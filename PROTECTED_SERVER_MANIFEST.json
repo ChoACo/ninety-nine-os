@@ -170,6 +170,35 @@
         "teardownConsolidatedSession",
         "onAuthError:"
       ]
+    },
+    "src/nnos/orchestrator/clockwork_engine.py": {
+      "baseline_lines": 767,
+      "min_lines": 651,
+      "required_symbols": [
+        "AutonomousClockworkEngine",
+        "DEFAULT_CLOCKWORK_GEARS",
+        "_fast_track_suppressed_sig",
+        "is_damine_lockout_window_kst"
+      ]
+    },
+    "src/nnos/orchestrator/autonomous_os.py": {
+      "baseline_lines": 370,
+      "min_lines": 314,
+      "required_symbols": [
+        "DriftDiagnosis",
+        "diagnose_store_drift",
+        "run_ssot_self_heal",
+        "bunjang_remote_absent_count"
+      ]
+    },
+    "src/nnos/v3_server/scheduler.py": {
+      "baseline_lines": 257,
+      "min_lines": 218,
+      "required_symbols": [
+        "MaintenanceScheduler",
+        "run_all_backups_now",
+        "_last_backup_attempt_mono"
+      ]
     }
   }
 }

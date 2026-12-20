@@ -39,6 +39,8 @@ class DriftDiagnosis:
     band_stale_reserved_rows: int = 0
     unhidden_cross_channel_sold: int = 0
     unlinked_band_posts: int = 0
+    bunjang_dirty_count: int = 0
+    bunjang_remote_absent_count: int = 0
     snapshot_invariant_ok: bool = True
     total_drift: int = 0
     health_score: int = 100
@@ -55,6 +57,8 @@ class DriftDiagnosis:
             "band_stale_reserved_rows": self.band_stale_reserved_rows,
             "unhidden_cross_channel_sold": self.unhidden_cross_channel_sold,
             "unlinked_band_posts": self.unlinked_band_posts,
+            "bunjang_dirty_count": self.bunjang_dirty_count,
+            "bunjang_remote_absent_count": self.bunjang_remote_absent_count,
             "snapshot_invariant_ok": self.snapshot_invariant_ok,
             "total_drift": self.total_drift,
             "health_score": self.health_score,
@@ -114,6 +118,40 @@ def _count_stale_band_reserved(conn: sqlite3.Connection, ref: datetime) -> int:
     return stale
 
 
+def _count_dirty_bunjang_skus(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(DISTINCT l.sku_id) AS cnt
+        FROM channel_listings AS l
+        JOIN skus AS s ON s.sku_id = l.sku_id
+        WHERE UPPER(l.channel_code) = 'BUNJANG'
+          AND COALESCE(l.remote_listing_id, '') != ''
+          AND l.listing_status = 'ACTIVE'
+          AND COALESCE(
+              json_array_length(json_extract(s.attributes_json, '$.bunjang_dirty_fields')),
+              0
+          ) > 0
+          AND s.state NOT IN ('SOLD', 'LIQUIDATED');
+        """
+    ).fetchone()
+    return int(row["cnt"] or 0) if row is not None else 0
+
+
+def _count_bunjang_remote_absent_skus(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(DISTINCT s.sku_id) AS cnt
+        FROM skus AS s
+        JOIN channel_listings AS l ON l.sku_id = s.sku_id
+        WHERE UPPER(l.channel_code) = 'BUNJANG'
+          AND l.listing_status = 'RECONCILE_REQUIRED'
+          AND COALESCE(json_extract(s.attributes_json, '$.bunjang_remote_absent'), 0) = 1
+          AND s.state NOT IN ('SOLD', 'LIQUIDATED');
+        """
+    ).fetchone()
+    return int(row["cnt"] or 0) if row is not None else 0
+
+
 def diagnose_store_drift(
     db: LedgerDatabase,
     *,
@@ -133,6 +171,8 @@ def diagnose_store_drift(
         band_dups = count_band_duplicate_active_posts(conn)
         band_stale_res = _count_stale_band_reserved(conn, ref)
         unhidden_sold = _count_unhidden_cross_channel_sold(conn)
+        bj_dirty = _count_dirty_bunjang_skus(conn)
+        bj_absent = _count_bunjang_remote_absent_skus(conn)
         snap = read_store_snapshot(conn, now=ref)
 
     inv_ok = (
@@ -147,6 +187,8 @@ def diagnose_store_drift(
         + band_stale_res
         + unhidden_sold
         + unlinked_band
+        + bj_dirty
+        + bj_absent
         + (0 if inv_ok else 1)
     )
 
@@ -157,6 +199,8 @@ def diagnose_store_drift(
         + min(25, band_dups * 2)
         + min(20, band_stale_res)
         + min(15, unlinked_band)
+        + min(15, bj_dirty * 3)
+        + min(15, bj_absent * 3)
         + (0 if inv_ok else 20)
     )
     health_score = max(0, min(100, 100 - penalty))
@@ -176,15 +220,19 @@ def diagnose_store_drift(
         if band_dups:
             parts.append(f"밴드 중복 {band_dups}건")
         reason = f"{' · '.join(parts)} 감지 → 무부하 원장 자가치유 우선 실행"
+    elif bj_dirty > 0:
+        recommended = "bunjang_dirty_push"
+        reason = f"번장 수정 미반영 {bj_dirty}건 감지 → 번장 자동 푸시 우선 실행"
     elif band_stale_res > 0:
         recommended = "band_reservation_live_sync"
         reason = f"밴드 예약 미확인/경과 {band_stale_res}건 → 실시간 예약 상태 대조 예정"
-    elif unlinked_band > 0:
-        recommended = "band_incremental_sync"
-        reason = f"1:1 미매칭 밴드 게시물 {unlinked_band}건 → 실상태 1:1 대조 필요"
     elif not inv_ok:
         recommended = "ssot_drift_self_heal"
         reason = "원장 합계 항등식 오차 감지 → 자가치유 점검 필요"
+    elif bj_absent > 0:
+        reason = f"번장 원격 미존재 {bj_absent}건 감지 · 통합재고에서 확인/보관 필요"
+    elif unlinked_band > 0:
+        reason = f"1:1 미매칭 밴드 게시물 {unlinked_band}건 · 정규 주기에서 대조 예정"
 
     return DriftDiagnosis(
         bunjang_duplicate_listings=bj_dups,
@@ -193,6 +241,8 @@ def diagnose_store_drift(
         band_stale_reserved_rows=band_stale_res,
         unhidden_cross_channel_sold=unhidden_sold,
         unlinked_band_posts=unlinked_band,
+        bunjang_dirty_count=bj_dirty,
+        bunjang_remote_absent_count=bj_absent,
         snapshot_invariant_ok=inv_ok,
         total_drift=total_drift,
         health_score=health_score,

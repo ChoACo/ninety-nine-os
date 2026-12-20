@@ -6,10 +6,10 @@ import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
-from nnos.domain.entities import KST, kst_now
+from nnos.domain.entities import kst_now
 from nnos.domain.enums import ChannelCode, ListingStatus, SkuState
 from nnos.ledger.connection import LedgerDatabase
 from nnos.ledger.listing_repo import ListingRepository
@@ -18,11 +18,18 @@ from nnos.orchestrator.session_coordinator import ChannelSessionCoordinator
 
 logger = logging.getLogger(__name__)
 
-# Damine 21:00 close / 22:00 emergency reopen absolute-priority Band lockout windows.
-_DAMINE_LOCKOUT_WINDOWS: tuple[tuple[time, time], ...] = (
-    (time(20, 57, 30), time(21, 1, 30)),
-    (time(21, 57, 30), time(22, 1, 30)),
-)
+
+def _drift_signature(diag: Any) -> tuple[int, ...]:
+    """Compact drift signature used to prevent identical-state Fast-Track loops."""
+    return (
+        int(getattr(diag, "total_drift", 0) or 0),
+        int(getattr(diag, "unhidden_cross_channel_sold", 0) or 0),
+        int(getattr(diag, "bunjang_duplicate_listings", 0) or 0),
+        int(getattr(diag, "sku_state_mismatches", 0) or 0),
+        int(getattr(diag, "band_duplicate_active_posts", 0) or 0),
+        int(getattr(diag, "bunjang_dirty_count", 0) or 0),
+        int(getattr(diag, "band_stale_reserved_rows", 0) or 0),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,16 +138,8 @@ def is_in_damine_band_lockout(
     """Return True during Damine 21:00/22:00 lockout across ALL stores (_GLOBAL_CHROME_LOCK)."""
     from nnos.domain.damine_lockout import is_damine_lockout_window_kst
 
-    if is_damine_lockout_window_kst(now_kst):
-        return True
-    if str(store_profile_id or "").strip().lower() != "damine":
-        return False
-    current = now_kst or kst_now()
-    localized = (
-        current.replace(tzinfo=KST) if current.tzinfo is None else current.astimezone(KST)
-    )
-    now_t = localized.time()
-    return any(start <= now_t <= end for start, end in _DAMINE_LOCKOUT_WINDOWS)
+    del store_profile_id  # Lockout applies globally across all stores sharing Chrome.
+    return is_damine_lockout_window_kst(now_kst)
 
 
 class AutonomousClockworkEngine:
@@ -174,6 +173,7 @@ class AutonomousClockworkEngine:
         self._paused: bool = False
         self._last_run_at: dict[str, datetime] = {}
         self._last_error_until: dict[str, datetime] = {}
+        self._fast_track_suppressed_sig: dict[str, tuple[int, ...]] = {}
         self._last_self_heal_at: str = ""
 
     def _record_result(self, result: ClockworkRunResult) -> None:
@@ -347,8 +347,8 @@ class AutonomousClockworkEngine:
         band_locked = is_in_damine_band_lockout(self.store_profile_id, current)
         band_delegated = bool(getattr(self._runtime, "_remote_cdp_delegated", False))
 
-        # AI Drift Fast-Track: pull urgent self-heal / hide / reservation sync forward
-        # without waiting for fixed timers (respecting 90s cooldown & error backoff).
+        # AI Drift Fast-Track: pull urgent self-heal / hide / dirty-push / sync forward
+        # without waiting for fixed timers (respecting 90s cooldown & no-op suppression).
         try:
             from nnos.orchestrator.autonomous_os import diagnose_store_drift
 
@@ -359,12 +359,21 @@ class AutonomousClockworkEngine:
                 if rec_gear is not None and not (
                     rec_gear.uses_band_cdp and (band_locked or band_delegated)
                 ):
-                    err_until = self._last_error_until.get(rec_id)
-                    last_ran = self._last_run_at.get(rec_id)
-                    in_backoff = err_until is not None and current < err_until
-                    in_cooldown = last_ran is not None and (current - last_ran).total_seconds() < 90
-                    if not in_backoff and not in_cooldown:
-                        return rec_gear
+                    cur_sig = _drift_signature(diag)
+                    suppressed_sig = self._fast_track_suppressed_sig.get(rec_id)
+                    if suppressed_sig is not None and suppressed_sig == cur_sig:
+                        rec_gear = None
+                    elif suppressed_sig is not None:
+                        self._fast_track_suppressed_sig.pop(rec_id, None)
+                    if rec_gear is not None:
+                        err_until = self._last_error_until.get(rec_id)
+                        last_ran = self._last_run_at.get(rec_id)
+                        in_backoff = err_until is not None and current < err_until
+                        in_cooldown = (
+                            last_ran is not None and (current - last_ran).total_seconds() < 90
+                        )
+                        if not in_backoff and not in_cooldown:
+                            return rec_gear
         except Exception:
             pass
 
@@ -373,6 +382,7 @@ class AutonomousClockworkEngine:
                 continue
             due_at = self._next_due.get(gear.gear_id, current)
             if current >= due_at:
+                self._fast_track_suppressed_sig.pop(gear.gear_id, None)
                 return gear
         return None
 
@@ -429,8 +439,23 @@ class AutonomousClockworkEngine:
                 status, summary, mutated = self._dispatch_gear(gear.gear_id)
             finished_now = now if now is not None else self._now_provider()
             self._last_run_at[gear.gear_id] = finished_now
-            self._last_error_until.pop(gear.gear_id, None)
-            self._next_due[gear.gear_id] = finished_now + timedelta(seconds=gear.interval_sec)
+            if status == "ERROR":
+                backoff_until = finished_now + timedelta(seconds=gear.error_backoff_sec)
+                self._last_error_until[gear.gear_id] = backoff_until
+                self._next_due[gear.gear_id] = backoff_until
+            else:
+                self._last_error_until.pop(gear.gear_id, None)
+                self._next_due[gear.gear_id] = finished_now + timedelta(seconds=gear.interval_sec)
+                try:
+                    from nnos.orchestrator.autonomous_os import diagnose_store_drift
+
+                    post_diag = diagnose_store_drift(self._db, now=finished_now)
+                    if post_diag.recommended_gear_id == gear.gear_id and not mutated:
+                        self._fast_track_suppressed_sig[gear.gear_id] = _drift_signature(post_diag)
+                    elif post_diag.recommended_gear_id != gear.gear_id:
+                        self._fast_track_suppressed_sig.pop(gear.gear_id, None)
+                except Exception:
+                    pass
             # If Band incremental sync promoted SOLD SKUs, trigger hide gear right away.
             if gear.gear_id == "band_incremental_sync" and mutated:
                 self._next_due["band_sold_bunjang_hide"] = finished_now
@@ -549,7 +574,18 @@ class AutonomousClockworkEngine:
             push_fn = getattr(self._runtime, "push_bunjang_updates", None)
             if not callable(push_fn):
                 return "NOOP", "번장 수정 푸시 서비스 미연결", False
-            push_fn(dirty_ids)
+            res = push_fn(dirty_ids)
+            if isinstance(res, dict) and any(
+                k in res for k in ("applied_count", "failed_count", "skipped_count")
+            ):
+                applied_cnt = int(res.get("applied_count", 0) or 0)
+                failed_cnt = int(res.get("failed_count", 0) or 0)
+                if applied_cnt == 0 and failed_cnt > 0:
+                    return "ERROR", f"번장 수정 미반영 푸시 실패 {failed_cnt}건", False
+                if applied_cnt == 0:
+                    return "NOOP", "번장 수정 미반영 대상 건너뜀", False
+                note = f" (실패 {failed_cnt}건)" if failed_cnt > 0 else ""
+                return "OK", f"번장 수정 미반영 자동 반영 {applied_cnt}건{note}", True
             return "OK", f"번장 수정 미반영 자동 반영 {len(dirty_ids)}건", True
 
         if gear_id == "ssot_drift_self_heal":

@@ -58,6 +58,7 @@ class MaintenanceScheduler:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_backup_date: str | None = None
+        self._last_backup_attempt_mono: float = 0.0
         self._last_backup_summary: dict[str, Any] | None = None
         self._last_archive_summary: dict[str, Any] | None = None
         self._state_path = self._settings.state_dir / "scheduler_state.json"
@@ -240,11 +241,17 @@ class MaintenanceScheduler:
                     and now.hour == 4
                     and self._last_backup_date != today
                     and not is_damine_lockout_window(now)
+                    and (
+                        self._last_backup_attempt_mono == 0.0
+                        or (time.monotonic() - self._last_backup_attempt_mono) >= 600.0
+                    )
                 ):
-                    self.run_all_backups_now()
-                    if self._settings.archive_mirror_dir is not None:
-                        self.run_cold_archive_now()
-                    self._last_backup_date = today
-                    self._save_state()
+                    self._last_backup_attempt_mono = time.monotonic()
+                    backup_res = self.run_all_backups_now()
+                    if backup_res.get("ok"):
+                        if self._settings.archive_mirror_dir is not None:
+                            self.run_cold_archive_now()
+                        self._last_backup_date = today
+                        self._save_state()
             except Exception as exc:
                 logger.exception("Maintenance scheduler tick error: %s", exc)
