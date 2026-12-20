@@ -217,11 +217,34 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
                 "damine",
                 dry_run=False,
                 max_posts=600,
-                max_posts_per_account=60,
+                max_posts_per_account=120,
                 max_tabs=2,
                 use_uploader_urls=True,
             )
-            completed_scan = True
+            scanned_cnt = int(summary.get("scanned_today_posts") or 0)
+            acted_cnt = (
+                int(summary.get("posted") or 0)
+                + int(summary.get("skipped") or 0)
+                + int(summary.get("queued_review") or 0)
+                + int(summary.get("failed") or 0)
+            )
+            if summary.get("error") or (scanned_cnt == 0 and acted_cnt == 0):
+                fatal_error = True
+                completed_scan = False
+                summary = {
+                    **summary,
+                    "error": str(
+                        summary.get("error")
+                        or "당일 게시글 스캔 0건 (비정상 빈 스캔 — 60초 후 자동 재시도)"
+                    ),
+                }
+                logger.warning(
+                    "[damine-2105] suspicious empty/error scan detected; "
+                    "deferring reopen and scheduling 60s retry: %s",
+                    summary.get("error"),
+                )
+            else:
+                completed_scan = True
             logger.info(
                 "[damine-2105] scan finished: scanned=%s posted=%s skipped=%s "
                 "review=%s failed=%s ties=%s",
@@ -292,12 +315,13 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
                                 "created_at": kst_now().isoformat(),
                             },
                         )
-            reopen_summary = daemon._check_damine_unconfirmed_and_maybe_reopen(
-                "damine",
-                trigger_sync=True,
-                source="2105_auto",
-            )
-            summary["reopen_gate"] = reopen_summary
+            if completed_scan and not fatal_error:
+                reopen_summary = daemon._check_damine_unconfirmed_and_maybe_reopen(
+                    "damine",
+                    trigger_sync=True,
+                    source="2105_auto",
+                )
+                summary["reopen_gate"] = reopen_summary
         except Exception as exc:
             fatal_error = True
             logger.warning("Damine 21:05 auto winner mention failed: %s", exc, exc_info=True)
@@ -310,6 +334,11 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
                 else:
                     daemon._damine_mention_retry_after = 0.0
             finished_iso = kst_now().isoformat(timespec="seconds")
+            checkpoint_detail = (
+                {k: v for k, v in summary.items() if k != "details"}
+                if isinstance(summary, dict)
+                else {}
+            )
             try:
                 CheckpointRepository(runtime.db).upsert_checkpoint(
                     "damine_winner_mention_2105",
@@ -325,7 +354,7 @@ def maybe_run_damine_2105_winner_mentions(daemon: Any) -> bool:
                     last_succeeded_at=(
                         finished_iso if completed_scan and not fatal_error else None
                     ),
-                    detail=summary,
+                    detail=checkpoint_detail,
                 )
             except Exception:
                 logger.warning("Failed to record 21:05 mention checkpoint", exc_info=True)

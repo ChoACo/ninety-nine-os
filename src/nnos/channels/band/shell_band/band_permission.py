@@ -277,6 +277,18 @@ def _arm_permission_modal(page: Any, target_label: str) -> tuple[Any, Any, bool]
     return confirm, cancel, enabled
 
 
+def _assert_already_set_or_raise(page: Any, target_label: str) -> None:
+    """Verify the band row genuinely shows ``target_label`` before accepting ``already_set``."""
+    try:
+        row_text = _comment_permission_row(page).inner_text()
+    except Exception:
+        row_text = ""
+    if target_label not in row_text:
+        raise RuntimeError(
+            f"확인 버튼 비활성 상태지만 실제 권한이 '{target_label}'이 아닙니다 (row={row_text!r}). 재시도합니다."
+        )
+
+
 def set_band_comment_permission(
     session: BandSession,
     target_label: str,
@@ -323,6 +335,7 @@ def set_band_comment_permission(
                 if not enabled:
                     cancel.click()
                     confirm.wait_for(state="hidden", timeout=10_000)
+                    _assert_already_set_or_raise(page, target_label)
                     return {
                         "changed": False,
                         "already_set": True,
@@ -369,6 +382,7 @@ def set_band_comment_permission(
                             if not enabled:
                                 cancel.click()
                                 confirm.wait_for(state="hidden", timeout=10_000)
+                                _assert_already_set_or_raise(page, target_label)
                                 return {
                                     "changed": False,
                                     "already_set": True,
@@ -392,6 +406,7 @@ def set_band_comment_permission(
                     if not enabled:
                         cancel.click()
                         confirm.wait_for(state="hidden", timeout=10_000)
+                        _assert_already_set_or_raise(page, target_label)
                         return {
                             "changed": False,
                             "already_set": True,

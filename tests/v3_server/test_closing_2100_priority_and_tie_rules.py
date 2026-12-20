@@ -156,3 +156,85 @@ def test_storage_janitor_resolves_db_path_store_root(tmp_path: Path) -> None:
     assert store_dir in janitor.store_roots
     status = janitor.inspect()
     assert status["buckets"]["backups"]["file_count"] == 1
+
+
+def test_2105_empty_scan_defers_reopen_and_schedules_retry(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from nnos.domain.enums import SchedulerTaskStatus
+    from nnos.hub.services import closing_service
+    from nnos.ledger.checkpoint_repo import CheckpointRepository
+    from nnos.ledger.connection import LedgerDatabase
+
+    kst = timezone(timedelta(hours=9))
+    fixed_now = datetime(2026, 12, 20, 21, 5, 10, tzinfo=kst)
+    monkeypatch.setattr(closing_service, "kst_now", lambda: fixed_now)
+
+    db = LedgerDatabase(tmp_path / "damine.db")
+    reopen_called = {"n": 0}
+    events: list[tuple[str, str, dict]] = []
+
+    daemon = SimpleNamespace(
+        _lock=threading.Lock(),
+        _runtimes={"damine": SimpleNamespace(db=db)},
+        _damine_mention_thread=None,
+        _damine_mention_retry_after=0.0,
+        _event_bus=SimpleNamespace(publish=lambda t, s, p: events.append((t, s, p))),
+        run_damine_auto_close_winner_mentions=lambda *_a, **_kw: {
+            "scanned_today_posts": 0,
+            "posted": 0,
+            "skipped": 0,
+            "queued_review": 0,
+            "failed": 0,
+            "details": [{"post_url": "should_not_persist"}],
+        },
+        _check_damine_unconfirmed_and_maybe_reopen=lambda *_a, **_kw: (
+            reopen_called.__setitem__("n", reopen_called["n"] + 1) or {}
+        ),
+    )
+
+    started = closing_service.maybe_run_damine_2105_winner_mentions(daemon)
+    assert started is True
+    # Wait for worker thread to finish
+    for _ in range(50):
+        if daemon._damine_mention_thread is None and events:
+            break
+        import time
+
+        time.sleep(0.05)
+
+    assert reopen_called["n"] == 0
+    assert daemon._damine_mention_retry_after > 0.0
+    cp = CheckpointRepository(db).get_checkpoint("damine_winner_mention_2105")
+    assert cp is not None
+    assert cp.status == SchedulerTaskStatus.FAILED
+    assert "details" not in (cp.detail or {})
+
+
+def test_band_permission_already_set_cross_checks_row_text() -> None:
+    import pytest
+
+    from nnos.channels.band.shell_band import band_permission
+
+    class _FakeRow:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def inner_text(self) -> str:
+            return self._text
+
+    # When row still says '모든 멤버', claiming '리더와 공동리더' already_set must raise!
+    orig = band_permission._comment_permission_row
+    try:
+        band_permission._comment_permission_row = lambda _p: _FakeRow("댓글 쓰기 모든 멤버 변경")
+        with pytest.raises(RuntimeError):
+            band_permission._assert_already_set_or_raise(None, "리더와 공동리더")
+
+        band_permission._comment_permission_row = lambda _p: _FakeRow(
+            "댓글 쓰기 리더와 공동리더 변경"
+        )
+        band_permission._assert_already_set_or_raise(None, "리더와 공동리더")
+    finally:
+        band_permission._comment_permission_row = orig

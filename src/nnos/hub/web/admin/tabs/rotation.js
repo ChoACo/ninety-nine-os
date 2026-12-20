@@ -19,7 +19,7 @@ function getRotationPhotoUrls(c) {
   const skuId = encodeURIComponent(c.sku_id);
   const urls = [];
   for (let i = 0; i < count; i += 1) {
-    urls.push(client.withTokenUrl(`/api/stores/${sid}/media/${skuId}/${i}?size=orig`));
+    urls.push(client.withTokenUrl(`/api/stores/${sid}/media/sku/${skuId}/${i}?size=orig`));
   }
   return urls;
 }

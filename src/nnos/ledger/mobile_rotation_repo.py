@@ -469,7 +469,7 @@ def list_bunjang_rotation_candidates(
         else:
             photos = []
             thumb_url = (
-                f"/api/stores/{store_id}/media/{sku_id}/0?size=thumb"
+                _build_sku_photo_entries(store_id, sku_id, 1)[0]["thumb_url"]
                 if photo_count > 0
                 else ""
             )

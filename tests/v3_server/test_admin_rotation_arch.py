@@ -138,7 +138,7 @@ def test_rotation_candidates_include_photos_false_and_bulk_band_listings(
     assert item["sku_id"] == "sku_a"
     assert item["photos"] == []
     assert item["photo_count"] == 1
-    assert item["thumbnail_url"] == "/api/stores/ninety_nine/media/sku_a/0?size=thumb"
+    assert item["thumbnail_url"] == "/api/stores/ninety_nine/media/sku/sku_a/0?size=thumb"
     assert item["selectable"] is False
     assert res["reserved_summary"]["count"] == 1
 
@@ -191,6 +191,7 @@ def test_rotation_js_static_invariants() -> None:
     text = js_path.read_text(encoding="utf-8")
     assert "include_photos=false" in text
     assert "getRotationPhotoUrls" in text
+    assert "/media/sku/${skuId}/${i}?size=orig" in text
     assert "rotResultsHost" in text
     assert "rotJobHost" in text
     assert "c.selectable !== false" in text
