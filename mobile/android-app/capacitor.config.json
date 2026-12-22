@@ -3,15 +3,16 @@
   "appName": "99 OS",
   "webDir": "www",
   "android": {
-    "allowMixedContent": false,
+    "allowMixedContent": true,
     "captureInput": true,
     "webContentsDebuggingEnabled": false
   },
   "server": {
-    "url": "https://os.ninety-nine-vintage.store/pickup",
-    "cleartext": false,
+    "url": "https://os.ninety-nine-vintage.store/admin",
+    "cleartext": true,
     "allowNavigation": [
-      "os.ninety-nine-vintage.store"
+      "os.ninety-nine-vintage.store",
+      "192.168.219.105"
     ]
   },
   "plugins": {
@@ -31,3 +32,4 @@
     }
   }
 }
+

@@ -674,15 +674,21 @@ def build_runtime(
                 archive_after_days=storage.archive_after_days
             ),
         )
-        sleep_guard.register_hook(
-            PowerEvent.RESUMED_FROM_SLEEP,
-            lambda: scheduler.run_catchup_cycle(PowerEvent.RESUMED_FROM_SLEEP),
-            name="wake_catchup_scheduler",
-        )
         secure_store = SecureStore(
             default_secure_store_path(storage),
             fallback_path=shared_secrets_path,
         )
+        remote_hub_delegated = (
+            str(secure_store.get("remote_hub_enabled") or "").strip().lower()
+            in {"1", "true", "yes", "on"}
+            or os.getenv("NNOS_SERVER_FIRST", "").strip().lower() in {"1", "true", "yes"}
+        )
+        if not remote_hub_delegated:
+            sleep_guard.register_hook(
+                PowerEvent.RESUMED_FROM_SLEEP,
+                lambda: scheduler.run_catchup_cycle(PowerEvent.RESUMED_FROM_SLEEP),
+                name="wake_catchup_scheduler",
+            )
         stored_background_mode = secure_store.get("chrome_background_mode") == "true"
         for transport in registry.transports():
             if isinstance(transport, WebCDPTransport):
