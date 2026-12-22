@@ -60,3 +60,6 @@ logs/
 .env.staging
 .env.prod
 src/*.egg-info/
+
+.pytest_tmp/
+.agent-state.json
