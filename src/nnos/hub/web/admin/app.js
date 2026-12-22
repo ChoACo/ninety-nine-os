@@ -33,6 +33,7 @@ import { renderControlView } from "./tabs/control.js?v=341";
 import { renderInventoryView } from "./tabs/inventory.js?v=341";
 import { renderBandView } from "./tabs/band.js?v=341";
 import { renderRotationView } from "./tabs/rotation.js?v=341";
+import { renderAiCoachView } from "./tabs/ai_coach.js?v=341";
 import { renderSystemView } from "./tabs/system.js?v=341";
 
 function renderStoreTabs() {
@@ -63,6 +64,7 @@ const ADMIN_TAB_TITLES = {
   inventory: "통합재고 관리",
   band: "네이버 밴드",
   rotation: "로테이션 발행",
+  "ai-coach": "AI 경영 코치",
   system: "토큰 · 서버",
 };
 
@@ -169,6 +171,7 @@ async function refreshActiveTab({ force = false } = {}) {
     else if (tab === "inventory") await renderInventoryView(ac.signal);
     else if (tab === "band") await renderBandView(ac.signal);
     else if (tab === "rotation") await renderRotationView(ac.signal);
+    else if (tab === "ai-coach") await renderAiCoachView(ac.signal);
     else if (tab === "system") await renderSystemView(ac.signal);
     if (seq === state.navSeq) {
       state.tabRenderedStore[tab] = store;

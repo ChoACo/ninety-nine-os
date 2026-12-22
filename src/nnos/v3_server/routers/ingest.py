@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import uuid
@@ -32,6 +33,12 @@ class SkuIngestPayload(BaseModel):
     band_price_krw: int = Field(default=0, ge=0)
     description: str = Field(default="")
     media_hashes: list[str] = Field(default_factory=list)
+    hashtags: list[str] = Field(default_factory=list)
+    material: str = Field(default="", max_length=200)
+    condition_grade: str = Field(default="", max_length=60)
+    condition_notes: str = Field(default="", max_length=500)
+    measurements: dict[str, Any] = Field(default_factory=dict)
+    platform_copies: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 def _resolve_ingested_media_path(data_dir: Path | None, sha256_hex: str) -> Path | None:
@@ -87,6 +94,66 @@ def _persist_media_hashes(
             )
 
 
+def _apply_extended_sku_metadata(
+    conn: sqlite3.Connection,
+    sku_id: str,
+    body: SkuIngestPayload,
+) -> None:
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(skus);").fetchall()}
+    attrs: dict[str, Any] = {}
+    if "attributes_json" in cols:
+        row = conn.execute(
+            "SELECT attributes_json FROM skus WHERE sku_id = ? LIMIT 1;",
+            (sku_id,),
+        ).fetchone()
+        if row is not None and row[0]:
+            try:
+                parsed = json.loads(str(row[0]))
+                if isinstance(parsed, dict):
+                    attrs = parsed
+            except Exception:
+                attrs = {}
+
+    updates: list[str] = []
+    params: list[Any] = []
+    if body.material.strip() and "material" in cols:
+        updates.append("material = ?")
+        params.append(body.material.strip())
+    if body.condition_grade.strip() and "condition_grade" in cols:
+        updates.append("condition_grade = ?")
+        params.append(body.condition_grade.strip())
+    if body.condition_notes.strip() and "condition_notes" in cols:
+        updates.append("condition_notes = ?")
+        params.append(body.condition_notes.strip())
+    if body.measurements and "measurements_json" in cols:
+        updates.append("measurements_json = ?")
+        params.append(json.dumps(body.measurements, ensure_ascii=False))
+
+    attrs_dirty = False
+    if body.hashtags:
+        clean_tags = [str(t).strip().lstrip("#") for t in body.hashtags if str(t).strip()]
+        if clean_tags:
+            attrs["hashtags"] = clean_tags
+            attrs_dirty = True
+    if body.platform_copies:
+        existing_copies = (
+            dict(attrs.get("platform_copies") or {})
+            if isinstance(attrs.get("platform_copies"), dict)
+            else {}
+        )
+        existing_copies.update(body.platform_copies)
+        attrs["platform_copies"] = existing_copies
+        attrs_dirty = True
+
+    if attrs_dirty and "attributes_json" in cols:
+        updates.append("attributes_json = ?")
+        params.append(json.dumps(attrs, ensure_ascii=False))
+
+    if updates:
+        params.append(sku_id)
+        conn.execute(f"UPDATE skus SET {', '.join(updates)} WHERE sku_id = ?;", params)
+
+
 def _upsert_sku(
     conn: sqlite3.Connection,
     body: SkuIngestPayload,
@@ -125,6 +192,7 @@ def _upsert_sku(
                 sku_id,
             ),
         )
+        _apply_extended_sku_metadata(conn, sku_id, body)
         _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso, data_dir=data_dir)
         return sku_id, "updated"
 
@@ -155,6 +223,7 @@ def _upsert_sku(
             now_iso,
         ),
     )
+    _apply_extended_sku_metadata(conn, sku_id, body)
     _persist_media_hashes(conn, sku_id, body.media_hashes, now_iso, data_dir=data_dir)
     return sku_id, "created"
 

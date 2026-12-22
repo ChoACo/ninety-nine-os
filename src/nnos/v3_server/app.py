@@ -26,6 +26,7 @@ from nnos.v3_server.logging_setup import configure_v3_logging
 from nnos.v3_server.notifications import NotificationStore
 from nnos.v3_server.routers import (
     admin_hub,
+    ai_director,
     channels,
     events,
     health,
@@ -233,6 +234,7 @@ def create_app(
 
     app.include_router(health.router)
     app.include_router(ledger.router)
+    app.include_router(ai_director.router)
     app.include_router(ops.router)
     app.include_router(admin_hub.router)
     app.include_router(channels.router)
