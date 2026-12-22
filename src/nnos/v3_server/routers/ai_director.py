@@ -131,27 +131,32 @@ def get_audit_feed(
         media_by_sku: dict[str, list[dict[str, Any]]] = {}
 
         if sku_ids:
-            placeholders = ",".join("?" for _ in sku_ids)
-            if _table_exists(conn, "channel_listings"):
-                for lrow in conn.execute(
-                    f"SELECT * FROM channel_listings WHERE sku_id IN ({placeholders});",
-                    sku_ids,
-                ).fetchall():
-                    d = dict(lrow)
-                    listings_by_sku.setdefault(str(d["sku_id"]), []).append(d)
-            if _table_exists(conn, "sku_media"):
-                for mrow in conn.execute(
-                    f"""
-                    SELECT media_id, sku_id, sort_order, shot_type, media_role,
-                           original_sha256, is_primary
-                    FROM sku_media
-                    WHERE sku_id IN ({placeholders})
-                    ORDER BY sort_order ASC;
-                    """,
-                    sku_ids,
-                ).fetchall():
-                    d = dict(mrow)
-                    media_by_sku.setdefault(str(d["sku_id"]), []).append(d)
+            has_listings = _table_exists(conn, "channel_listings")
+            has_media = _table_exists(conn, "sku_media")
+            chunk_size = 200
+            for start in range(0, len(sku_ids), chunk_size):
+                chunk = sku_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                if has_listings:
+                    for lrow in conn.execute(
+                        f"SELECT * FROM channel_listings WHERE sku_id IN ({placeholders});",
+                        chunk,
+                    ).fetchall():
+                        d = dict(lrow)
+                        listings_by_sku.setdefault(str(d["sku_id"]), []).append(d)
+                if has_media:
+                    for mrow in conn.execute(
+                        f"""
+                        SELECT media_id, sku_id, sort_order, shot_type, media_role,
+                               original_sha256, is_primary
+                        FROM sku_media
+                        WHERE sku_id IN ({placeholders})
+                        ORDER BY sort_order ASC;
+                        """,
+                        chunk,
+                    ).fetchall():
+                        d = dict(mrow)
+                        media_by_sku.setdefault(str(d["sku_id"]), []).append(d)
 
         band_stats: dict[str, Any] = {}
         if _table_exists(conn, "band_ledger_posts"):

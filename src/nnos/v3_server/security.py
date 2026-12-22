@@ -131,7 +131,7 @@ class SecurityHeadersMiddleware:
 
         async def guarded_receive() -> dict[str, Any]:
             nonlocal received_bytes
-            message = await receive()
+            message: dict[str, Any] = await receive()
             if message.get("type") == "http.request":
                 body = message.get("body") or b""
                 received_bytes += len(body)
@@ -146,11 +146,35 @@ class SecurityHeadersMiddleware:
                 status_code = int(message.get("status") or 200)
                 raw_headers = list(message.get("headers") or [])
                 existing_names = {h[0].lower() for h in raw_headers}
-                defaults = (
+                defaults: list[tuple[bytes, bytes]] = [
                     (b"x-content-type-options", b"nosniff"),
                     (b"x-frame-options", b"SAMEORIGIN"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (
+                        b"content-security-policy",
+                        (
+                            b"default-src 'self'; "
+                            b"script-src 'self' 'unsafe-inline'; "
+                            b"style-src 'self' 'unsafe-inline'; "
+                            b"img-src 'self' data: blob: https:; "
+                            b"connect-src 'self' https: wss:; "
+                            b"font-src 'self' data:; "
+                            b"frame-ancestors 'self'"
+                        ),
+                    ),
+                ]
+                req_headers = dict(scope.get("headers") or [])
+                is_https = (
+                    scope.get("scheme") == "https"
+                    or req_headers.get(b"x-forwarded-proto", b"").lower() == b"https"
                 )
+                if is_https:
+                    defaults.append(
+                        (
+                            b"strict-transport-security",
+                            b"max-age=31536000; includeSubDomains",
+                        )
+                    )
                 for h_name, h_val in defaults:
                     if h_name not in existing_names:
                         raw_headers.append((h_name, h_val))
@@ -192,10 +216,28 @@ class SecurityHeadersMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
-def _extract_token(authorization: str | None, query_token: str | None) -> str:
+_QUERY_TOKEN_EXACT_PATHS = frozenset({"/api/events", "/api/v3/events"})
+
+
+def _allows_query_token(request: Request) -> bool:
+    """Allow ?token= only on GET SSE streams and media proxy routes to prevent token leakage."""
+    if request.method.upper() != "GET":
+        return False
+    path = request.url.path
+    return path in _QUERY_TOKEN_EXACT_PATHS or "/media/" in path
+
+
+def _extract_token(
+    authorization: str | None,
+    query_token: str | None,
+    *,
+    allow_query: bool = True,
+) -> str:
     if authorization and authorization.lower().startswith("bearer "):
         return authorization[7:].strip()
-    return (query_token or "").strip()
+    if allow_query:
+        return (query_token or "").strip()
+    return ""
 
 
 _TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
@@ -219,7 +261,7 @@ def resolve_principal(
     authorization: str | None = Header(default=None),
     token: str | None = Query(default=None),
 ) -> AuthPrincipal | None:
-    """Authenticate Bearer or ?token= via HubTokenRegistry (fail-closed on public bind)."""
+    """Authenticate Bearer (or ?token= on SSE/media GET) via HubTokenRegistry."""
     reg = getattr(request.app.state, "token_registry", None)
     settings = getattr(request.app.state, "settings", None)
     if reg is None or not reg.is_auth_required():
@@ -239,8 +281,12 @@ def resolve_principal(
         raise HTTPException(status_code=429, detail="Too many authentication failures")
 
     try:
-        provided = _extract_token(authorization, token)
-        principal = reg.authenticate(provided) if provided else None
+        provided = _extract_token(
+            authorization,
+            token,
+            allow_query=_allows_query_token(request),
+        )
+        principal: AuthPrincipal | None = reg.authenticate(provided) if provided else None
     except Exception as exc:
         raise HTTPException(
             status_code=401, detail="Invalid or malformed authentication token"

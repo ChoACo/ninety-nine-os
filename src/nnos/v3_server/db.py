@@ -28,6 +28,7 @@ class StoreDatabase:
         self._local = threading.local()
         self._ro_lock = threading.Lock()
         self._ro_conns: dict[int, sqlite3.Connection] = {}
+        self._write_conn: sqlite3.Connection | None = None
 
     @property
     def db_path(self) -> Path:
@@ -53,6 +54,7 @@ class StoreDatabase:
                 str(self.db_path),
                 timeout=15.0,
                 isolation_level=None,
+                check_same_thread=False,
             )
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
@@ -62,6 +64,30 @@ class StoreDatabase:
         conn.execute("PRAGMA temp_store = MEMORY;")
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _get_write_conn(self) -> sqlite3.Connection:
+        conn = self._write_conn
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1;")
+                return conn
+            except sqlite3.Error:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                self._write_conn = None
+        conn = self._connect(readonly=False)
+        self._write_conn = conn
+        return conn
+
+    def _reset_write_conn(self) -> None:
+        if self._write_conn is not None:
+            try:
+                self._write_conn.close()
+            except sqlite3.Error:
+                pass
+            self._write_conn = None
 
     def _prune_dead_ro_conns(self) -> None:
         alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
@@ -103,25 +129,22 @@ class StoreDatabase:
         if not self.exists():
             return {"ok": False, "skipped": "db_missing"}
         with self._write_lock:
-            conn = self._connect(readonly=False)
-            try:
-                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-                conn.execute("PRAGMA optimize;")
-                return {
-                    "ok": True,
-                    "busy": int(row[0]) if row else 0,
-                    "log_frames": int(row[1]) if row else 0,
-                    "checkpointed_frames": int(row[2]) if row else 0,
-                }
-            finally:
-                conn.close()
+            conn = self._get_write_conn()
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            conn.execute("PRAGMA optimize;")
+            return {
+                "ok": True,
+                "busy": int(row[0]) if row else 0,
+                "log_frames": int(row[1]) if row else 0,
+                "checkpointed_frames": int(row[2]) if row else 0,
+            }
 
     def run_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """Execute a transactional write under the shared per-path single-writer lock."""
         with self._write_lock:
             max_attempts = 6
             for attempt in range(max_attempts):
-                conn = self._connect(readonly=False)
+                conn = self._get_write_conn()
                 try:
                     conn.execute("BEGIN IMMEDIATE;")
                     result = fn(conn)
@@ -133,21 +156,20 @@ class StoreDatabase:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK;")
                     except sqlite3.Error:
-                        pass
+                        self._reset_write_conn()
                     msg = str(exc).lower()
                     if ("locked" in msg or "busy" in msg) and attempt < max_attempts - 1:
                         time.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.04))
                         continue
+                    self._reset_write_conn()
                     raise
                 except Exception:
                     try:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK;")
                     except sqlite3.Error:
-                        pass
+                        self._reset_write_conn()
                     raise
-                finally:
-                    conn.close()
             raise RuntimeError("Unreachable write retry exit")
 
     def snapshot_health(self) -> dict[str, Any]:

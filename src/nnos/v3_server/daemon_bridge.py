@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ class DaemonBridge:
         self._event_bus = event_bus
         self._daemon: Any | None = daemon
         self._boot_error: str | None = None
+        self._stop_event = threading.Event()
 
     @property
     def is_attached(self) -> bool:
@@ -163,6 +165,7 @@ class DaemonBridge:
         threading.Thread(target=_prewarm, name="nnos-cache-prewarm", daemon=True).start()
 
     def stop(self) -> None:
+        self._stop_event.set()
         if self._daemon is not None:
             try:
                 self._daemon.stop(timeout_sec=3.0)
@@ -207,16 +210,19 @@ class DaemonBridge:
         *,
         timeout_sec: float = 1800.0,
     ) -> dict[str, Any]:
-        """Block SerialJobQueue worker until the spawned daemon thread reaches terminal status."""
+        """Wait for spawned daemon thread to reach terminal status using interruptible Event."""
         if not callable(status_fn):
             return initial
         deadline = time.monotonic() + timeout_sec
         current = dict(initial)
-        while time.monotonic() < deadline:
+        wait_step = 0.25
+        while time.monotonic() < deadline and not self._stop_event.is_set():
             status = str(current.get("status") or "").upper()
             if status in {"COMPLETED", "FAILED", "CANCELLED", "IDLE", "SKIPPED_LOCKOUT"}:
                 return current
-            time.sleep(0.5)
+            if self._stop_event.wait(timeout=wait_step):
+                break
+            wait_step = min(1.0, wait_step * 1.25)
             snap = status_fn(store_id)
             if isinstance(snap, dict):
                 current = dict(snap)

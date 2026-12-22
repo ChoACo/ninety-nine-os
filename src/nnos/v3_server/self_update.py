@@ -40,11 +40,30 @@ def _clear_stale_git_index_lock(repo: Path, *, max_age_sec: float = 120.0) -> bo
         return False
 
 
-def _repo_root() -> Path:
+def _server_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _run(args: list[str], *, cwd: Path, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def _repo_root() -> Path:
+    """Locate the enclosing git repository root (monorepo-aware)."""
+    here = Path(__file__).resolve()
+    for candidate in (here.parents[3], here.parents[4], *here.parents[5:]):
+        if (candidate / ".git").exists():
+            return candidate
+    return here.parents[3]
+
+
+def _default_update_branch() -> str:
+    return os.getenv("NNOS_UPDATE_BRANCH", "main").strip() or "main"
+
+
+def _run(
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout: float = 60.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args,
         cwd=str(cwd),
@@ -52,6 +71,7 @@ def _run(args: list[str], *, cwd: Path, timeout: float = 60.0) -> subprocess.Com
         text=True,
         timeout=timeout,
         check=False,
+        env=env,
     )
 
 
@@ -61,10 +81,16 @@ def _git_head(repo: Path) -> str:
 
 
 def _verify_v3_imports(repo: Path) -> tuple[bool, str]:
+    server_dir = repo / "os-server" if (repo / "os-server" / "src").is_dir() else _server_root()
+    env = dict(os.environ)
+    src_path = str(server_dir / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
     res = _run(
         [sys.executable, "-c", "import nnos.v3_server.app; print('V3_IMPORT_OK')"],
-        cwd=repo,
+        cwd=server_dir,
         timeout=30.0,
+        env=env,
     )
     if res.returncode == 0 and "V3_IMPORT_OK" in res.stdout:
         return True, "ok"
@@ -110,13 +136,13 @@ def _schedule_detached_restart(repo: Path, port: int) -> None:
 
 def run_v3_self_update(
     *,
-    branch: str = "v3",
+    branch: str | None = None,
     port: int = 8799,
     force_restart: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Pull latest v3 code, verify imports (auto-rollback on error), and restart."""
-    clean_branch = str(branch or "v3").strip()
+    clean_branch = str(branch or _default_update_branch()).strip()
     if not clean_branch or clean_branch.startswith("-") or not re.fullmatch(
         r"[A-Za-z0-9._/-]{1,64}", clean_branch
     ):

@@ -31,6 +31,8 @@ class SkuIngestPayload(BaseModel):
     gender_target: str = Field(default="MEN", pattern="^(MEN|WOMEN|KIDS|UNISEX)$")
     price_krw: int = Field(default=0, ge=0)
     band_price_krw: int = Field(default=0, ge=0)
+    sourcing_cost_krw: int | None = Field(default=None, ge=0)
+    estimated_weight_kg: float | None = Field(default=None, gt=0.0, le=20.0)
     description: str = Field(default="")
     media_hashes: list[str] = Field(default_factory=list)
     hashtags: list[str] = Field(default_factory=list)
@@ -129,7 +131,21 @@ def _apply_extended_sku_metadata(
         updates.append("measurements_json = ?")
         params.append(json.dumps(body.measurements, ensure_ascii=False))
 
+    resolved_cost: int | None = None
+    if body.sourcing_cost_krw is not None:
+        resolved_cost = max(0, int(body.sourcing_cost_krw))
+    elif body.estimated_weight_kg is not None:
+        # Single-supplier fixed 1kg = 5,000 KRW + 10% default discard loss buffer
+        raw_cost = max(0.05, float(body.estimated_weight_kg)) * 5_000.0 * 1.10
+        resolved_cost = int(((int(raw_cost) + 99) // 100) * 100)
+    if resolved_cost is not None and "sourcing_cost_krw" in cols:
+        updates.append("sourcing_cost_krw = ?")
+        params.append(resolved_cost)
+
     attrs_dirty = False
+    if body.estimated_weight_kg is not None:
+        attrs["estimated_weight_kg"] = round(float(body.estimated_weight_kg), 3)
+        attrs_dirty = True
     if body.hashtags:
         clean_tags = [str(t).strip().lstrip("#") for t in body.hashtags if str(t).strip()]
         if clean_tags:

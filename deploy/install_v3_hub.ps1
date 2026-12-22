@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     서버 PC에 NinetyNineOS_v3_24x7_Hub Windows 작업 스케줄러를 등록합니다.
     (v3_server/self_update.py의 schtasks /run /tn NinetyNineOS_v3_24x7_Hub 자동 재기동과 연동)

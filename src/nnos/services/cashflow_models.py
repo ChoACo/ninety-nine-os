@@ -33,11 +33,22 @@ def emit_progress(
         return
 
 
+STANDARD_SHIPPING_NOTICE = (
+    "결제 완료 후 평일 기준 1~3영업일 이내 순차 출고됩니다. (주말/공휴일 제외)"
+)
+FORBIDDEN_SHIPPING_PHRASES: tuple[str, ...] = (
+    "당일발송",
+    "당일 발송",
+    "오늘출발",
+    "오늘 출발",
+    "4시 전 결제",
+    "오후 4시 전",
+)
 URGENT_SALE_NOTICE = (
-    "⚡ [신상 입고 전 72시간 창고 급매] 오후 4시 전 결제 시 당일 발송 / "
+    "⚡ [신상 입고 전 72시간 창고 급매] 결제 완료 후 평일 기준 1~3영업일 이내 순차 출고 / "
     "2벌 이상 합배송 5,000원 추가 할인\n\n"
 )
-SAME_DAY_TAG = "[당일발송]"
+SAME_DAY_TAG = "[급매]"
 _BUNJANG_TITLE_LIMIT = 40
 _BAND_DAILY_CHECKPOINT = "band_daily_sync_2130"
 

@@ -1,27 +1,24 @@
-# Ninety-Nine OS v2.2 Master Architecture Specification
+# Ninety-Nine OS v3.5+ Master Architecture Specification
 
 > **문서 목적 (아키텍처 기준 헌법)**:
-> 본 문서는 **Ninety-Nine OS v2.2+** (`1bff847` / PR-84 기준)의 단일 아키텍처 기준서다.
-> 모든 PR 작성 시 **레이어 의존성 규칙, SQLite WAL 트랜잭션 규약, 정수형 금액 단위, 다미네 21:00 마감 락아웃 보호, HUD 무-SQL 원칙**을 엄격히 준수한다.
+> 본 문서는 **Ninety-Nine OS v3.5+** (2-PC 분리 모노레포: `os-main` + `os-server` + `packages/nnos-shared` + `mobile/android-app`)의 단일 아키텍처 기준서다.
+> 모든 PR 작성 시 **레이어 의존성 규칙, SQLite WAL 트랜잭션 규약(24 마이그레이션), 정수형 금액 단위(1kg=5,000원 BEP), 다미네 21:00 마감 락아웃 보호, 당일발송 금지 가드레일, Win10/PowerShell 5.1 호환**을 엄격히 준수한다.
 
 ---
 
 ## 1. 실행 환경 및 운영 구조 전제
 
-### 1.1 타깃 로컬 머신 스펙 및 멀티스토어 고정
-- **CPU**: AMD Ryzen 5 7500F (6 Cores / 12 Threads)
-- **RAM**: 32GB DDR5
-- **GPU**: **NVIDIA RTX 5060 Ti 16GB VRAM** (`sm_120`, PyTorch `cu128` 이상)
-- **운영 스토어 (2개 고정, 프로세스 내 격리)**:
-  - **나인티나인**: `D:\OS\data`
-  - **다미네옷가게**: `D:\OS\data_damine` (`plain_description=True`, `force_disable_watermark=True` 강제)
+### 1.1 2-PC 하이브리드 실행 환경 및 동적 멀티스토어
+- **Main PC (`os-main`)**: Windows 11 · Ryzen 5 7500F · 32GB DDR5 · **NVIDIA RTX 5060 Ti 16GB VRAM** (`BAAI/bge-m3` 시맨틱 임베딩, Ollama `qwen2.5:14b`, PyQt6 콕핏, 3-Tier 파일명 시간 우선 인테이크, Closed-Loop 자율 학습).
+- **24/7 Server PC (`os-server`)**: **Windows 10 + PowerShell 5.1** · Zero-Qt / Zero-GPU FastAPI + SQLite WAL SSOT · Caddy LAN HTTPS + Cloudflare Tunnel · PWA (`/admin`, `/pickup`) + Android Capacitor 래퍼.
+- **동적 멀티스토어 레지스트리 (`/api/v3/control-plane/stores`)**: 기본 2개 스토어(`ninety_nine`, `damine`)를 유지하면서 동적 N개 위탁 센터로 확장 가능.
 
 ### 1.2 시스템 설계 5대 절대 원칙
-1. **단일 진실 공급원(SSOT)**: 분산 JSON 파일을 사용하지 않는다. 모든 재고·리스팅·회전 상태·판매·예산 기록은 `SQLite (WAL 모드, 마이그레이션 21개)` 단일 원장과 불변 `sku_events` 테이블에 원자적으로 기록한다.
-2. **로컬 GPU 1차 오프로딩 (`$0` API 우선)**: 샷 분류(`SigLIP`), 라벨/케어라벨 `OCR`, 유사 검색(`Visual RAG`), 스튜디오 누끼(`BiRefNet` + 자연 그림자)는 로컬 16GB VRAM에서 처리하고 OpenRouter 주간 `$10` 예산은 고난도 추론에만 집중한다.
-3. **자율 톱니바퀴 엔진 (`AutonomousClockworkEngine`)**: 스토어별 독립 백그라운드 루프로 밴드 증분 스캔·교차 매칭·번장 자동 숨김·번장 판매완료 증분 동기화·수정 미반영 자동 푸시·유예 정리를 자율 실행한다. 단, **다미네 21:00 마감 / 21:30 열기 락아웃 구간(`20:57:30~21:01:30`, `21:27:30~21:31:30`)**에는 절대 우선권을 보장한다.
-4. **Fail-Closed & 단계적 정리 원칙**: 즉시 교차 채널 판매 정리 시 번개장터 원격 삭제는 금지하며 숨김(`hidden=True`)만 수행한다. 단, **밴드 판매 확정 후 7일 유예 기간이 경과한 상품**에 한해 자율 유예 정리(`cleanup_band_sold_bunjang_after_grace`)가 번개장터 원격 삭제를 수행한다. 밴드 게시글은 댓글 0개(또는 예약글)만 삭제하고, 댓글 1개 이상이면 임의 삭제 없이 이중판매 경고 태그로 분리한다.
-5. **HUD–DB 완전 절연 (Zero Raw SQL in HUD)**: `src/nnos/hud/` 계층(Views 및 ViewModels 모두 포함)은 `sqlite3`를 직접 import하거나 raw SQL을 실행하지 않는다. 모든 조회·집계는 `src/nnos/ledger/` 리포지토리와 `src/nnos/services/`를 경유한다.
+1. **단일 진실 공급원(SSOT)**: `os-server`의 `SQLite (WAL 모드, 마이그레이션 24개)`가 상품·원가·재고·채널 상태의 SSOT이며, `ninety-nine-vintage`(Supabase)와는 HMAC 웹훅/Outbox로 도메인 분리 양방향 연동한다.
+2. **로컬 GPU 1차 오프로딩 & 통합 FinOps (`/api/v3/control-plane/finops/budget`)**: 샷 분류·OCR·임베딩·코칭은 RTX 5060 Ti 로컬 우선(0원)으로 처리하고, 클라우드 예산은 통합 주간 원장(80% 로컬 전용 / 100% 무료 모델 폴백)으로 통제한다.
+3. **자율 톱니바퀴 엔진 & L1 고속 회전 (`auto_markdown.py`, `up_scheduler.py`)**: 5/10/15/21일 고속 회전, 1kg=5,000원 BEP 하한, 번장 무료 UP 5개 + 유료 UP 잔여량 관리, 3회 연속 실패 킬스위치를 적용한다. **다미네 20:55~22:00 KST 락아웃 및 02:45~03:15 리부트 구간**에는 모든 L1 쓰기를 절대 차단한다.
+4. **자사몰 숨쉬기 프로젝트 (`pulse_emitter.py`) & 당일발송 금지 (`nnos_shared.copy_guard`)**: `HubEventBus`의 100% 실제 판매·입고·가격인하 이벤트를 익명화(Zero PII)하여 `ninety-nine-vintage`로 실시간 송출하며, 모든 출고 안내는 `1~3영업일 순차 출고`로 통일한다.
+5. **Main–Server 완전 절연 (`main-pc-isolation.md`)**: `os-main`은 `os-server` SQLite DB에 직접 접근하지 않으며, 모든 쓰기와 경영 조회(`/api/v3/executive/*`, `/api/v3/bunjang/up-credits`)는 HTTP REST + SSE + 오프라인 스풀 큐를 경유한다.
 
 ---
 

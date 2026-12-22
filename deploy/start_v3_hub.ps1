@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Ninety-Nine OS v3 서버 PC 24x7 자동 재시작(Crash-Backoff) 슈퍼바이저 런처
 .EXAMPLE

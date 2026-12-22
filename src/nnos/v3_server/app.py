@@ -27,8 +27,11 @@ from nnos.v3_server.notifications import NotificationStore
 from nnos.v3_server.routers import (
     admin_hub,
     ai_director,
+    bunjang_up,
     channels,
+    control_plane,
     events,
+    executive,
     health,
     ingest,
     jobs,
@@ -74,6 +77,58 @@ _CACHE_INVALIDATING_EVENTS: frozenset[str] = frozenset(
 )
 
 
+def _forward_storefront_pulse_async(ev: Any) -> None:
+    """Emit PII-free live activity pulse to ninety-nine-vintage when configured (fail-open)."""
+    import os
+
+    vintage_url = os.getenv("NNOS_VINTAGE_URL", "").strip()
+    hmac_secret = os.getenv("OS_PULSE_HMAC_SECRET", "").strip()
+    if not vintage_url or not hmac_secret:
+        return
+    event_map = {
+        "band_sold_detected": ("CROSS_CHANNEL_SOLD", "네이버 밴드"),
+        "bunjang_sold_detected": ("CROSS_CHANNEL_SOLD", "번개장터"),
+        "sale_confirmed": ("CROSS_CHANNEL_SOLD", "전 채널"),
+        "sku_ingested": ("NEW_DROP_BATCH", "신상 입고"),
+        "optimization_updated": ("PRICE_DROP", "가격 인하"),
+    }
+    mapped = event_map.get(str(getattr(ev, "event_type", "") or ""))
+    if mapped is None:
+        return
+    pulse_type, default_channel = mapped
+    data = getattr(ev, "payload", None)
+    if not isinstance(data, dict):
+        data = {}
+    title = str(data.get("title") or data.get("sku_code") or f"{default_channel} 실시간 업데이트")
+    idem = str(
+        data.get("idempotency_key")
+        or f"{pulse_type.lower()}:{getattr(ev, 'store_id', 'nn')}:{getattr(ev, 'seq', 0)}"
+    )
+
+    def _send() -> None:
+        from nnos.channels.storefront.pulse_emitter import PulsePayload, emit_storefront_pulse
+
+        emit_storefront_pulse(
+            base_url=vintage_url,
+            hmac_secret=hmac_secret,
+            payload=PulsePayload(
+                idempotency_key=idem,
+                event_type=pulse_type,
+                channel_label=str(data.get("channel_label") or default_channel),
+                title=title,
+                brand=str(data["brand"]) if data.get("brand") else None,
+                price_krw=(
+                    int(data["price_krw"]) if isinstance(data.get("price_krw"), int) else None
+                ),
+                discount_pct=(
+                    int(data["discount_pct"]) if isinstance(data.get("discount_pct"), int) else None
+                ),
+            ),
+        )
+
+    threading.Thread(target=_send, name="nnos-pulse-emit", daemon=True).start()
+
+
 def _start_cache_invalidation_listener(
     event_bus: HubEventBus,
     stop_event: threading.Event,
@@ -94,6 +149,7 @@ def _start_cache_invalidation_listener(
                         cache.invalidate("", hard=True)
                     else:
                         cache.invalidate_store(sid, hard=True)
+                    _forward_storefront_pulse_async(ev)
 
     t = threading.Thread(
         target=_run,
@@ -237,6 +293,9 @@ def create_app(
     app.include_router(ai_director.router)
     app.include_router(ops.router)
     app.include_router(admin_hub.router)
+    app.include_router(bunjang_up.router)
+    app.include_router(executive.router)
+    app.include_router(control_plane.router)
     app.include_router(channels.router)
     app.include_router(pwa_bridge.router)
     app.include_router(push.router)

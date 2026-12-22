@@ -4,9 +4,11 @@
  */
 import { escapeHtml } from "/shared/api.js?v=341";
 import { client, state, storeLabel } from "../core/context.js?v=341";
+import { mountExecutivePanel } from "./executive_panel.js?v=341";
 
 function renderSkeleton() {
   return `
+    <div id="executivePanelHost"></div>
     <div class="card">
       <div class="card-title"><span>🧠 AI 경영 코치 · 실상품 종합검진</span><span class="chip sky">동기화 중</span></div>
       <div class="kpi-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">
@@ -23,6 +25,7 @@ export async function renderAiCoachView(signal) {
   if (!host) return;
   const sid = state.activeStore || "ninety_nine";
   host.innerHTML = renderSkeleton();
+  void mountExecutivePanel(host.querySelector("#executivePanelHost"), sid, signal);
 
   const data = await client.apiFetch(
     `/api/v3/ai-director/stores/${encodeURIComponent(sid)}/latest-report`,
@@ -32,6 +35,7 @@ export async function renderAiCoachView(signal) {
 
   if (!data?.has_report) {
     host.innerHTML = `
+      <div id="executivePanelHost"></div>
       <div class="card">
         <div class="card-title"><span>🧠 AI 경영 코치 (${escapeHtml(storeLabel(sid))})</span><span class="chip warn">미동기화</span></div>
         <div style="font-size:13px;color:rgb(var(--theme-muted));line-height:1.6;">
@@ -40,6 +44,7 @@ export async function renderAiCoachView(signal) {
         </div>
       </div>
     `;
+    void mountExecutivePanel(host.querySelector("#executivePanelHost"), sid, signal);
     return;
   }
 
@@ -50,6 +55,7 @@ export async function renderAiCoachView(signal) {
   const syncedAt = data.synced_at || "-";
 
   host.innerHTML = `
+    <div id="executivePanelHost"></div>
     <div class="card">
       <div class="card-title">
         <span>🧠 AI 경영 코치 · 종합검진 (${escapeHtml(storeLabel(sid))})</span>
@@ -89,4 +95,5 @@ export async function renderAiCoachView(signal) {
       </div>
     </div>
   `;
+  void mountExecutivePanel(host.querySelector("#executivePanelHost"), sid, signal);
 }

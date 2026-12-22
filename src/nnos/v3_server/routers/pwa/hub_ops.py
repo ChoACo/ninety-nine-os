@@ -209,8 +209,9 @@ def pwa_self_update(
 ) -> dict[str, Any]:
     payload = body or {}
     settings = request.app.state.settings
+    raw_branch = payload.get("branch")
     return run_v3_self_update(
-        branch=str(payload.get("branch") or "v3"),
+        branch=str(raw_branch) if raw_branch else None,
         port=int(settings.port),
         force_restart=bool(payload.get("force_restart", False)),
         dry_run=bool(settings.dry_run),

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     로컬 v3 검증(ruff/pytest) → origin/v3 푸시 → 서버 PC 원격 자가업데이트(/api/hub/self-update) 및 헬스체크 대기 스크립트
 .EXAMPLE
