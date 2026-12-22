@@ -207,8 +207,27 @@ async def receive_vintage_webhook(request: Request) -> dict[str, Any]:
 
     ev_type = str(payload.get("event_type") or "").upper()
     store_id = str(payload.get("store_id") or "ninety_nine")
+    from nnos.channels.storefront.vintage_bridge import handle_vintage_webhook_event
+
+    bridge_result = handle_vintage_webhook_event(
+        event_type=ev_type,
+        store_id=store_id,
+        payload=payload,
+        notifications=getattr(request.app.state, "notifications", None),
+    )
     bus = getattr(request.app.state, "event_bus", None)
     if bus is not None:
-        mapped = "sale_confirmed" if ev_type == "ORDER_PAID" else "ledger_changed"
+        if ev_type == "ORDER_PAID":
+            mapped = "sale_confirmed"
+        elif ev_type in {"ORDER_CANCELLED", "ORDER_REFUNDED"}:
+            mapped = "shipment_hold_cancelled"
+        else:
+            mapped = "ledger_changed"
         bus.publish(mapped, store_id=store_id, payload=payload)
-    return {"ok": True, "accepted": True, "event_type": ev_type, "store_id": store_id}
+    return {
+        "ok": True,
+        "accepted": True,
+        "event_type": ev_type,
+        "store_id": store_id,
+        "bridge": bridge_result,
+    }

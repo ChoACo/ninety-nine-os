@@ -47,9 +47,13 @@ def test_bunjang_free_5_and_paid_credits_management(tmp_path: Path) -> None:
 
 
 def test_storefront_q89_direct_buy_and_pulse_signing() -> None:
-    assert resolve_storefront_sale_mode(brand="Stone Island", price_krw=180_000) == "fixed_price"
-    assert resolve_storefront_sale_mode(brand="Uniqlo", explicit_direct_buy=True) == "fixed_price"
-    assert resolve_storefront_sale_mode(brand="Nike", explicit_auction=True) == "auction"
+    assert resolve_storefront_sale_mode(brand="Stone Island", price_krw=180_000) == "fixed"
+    assert resolve_storefront_sale_mode(brand="Uniqlo", explicit_direct_buy=True) == "fixed"
+    # Normal items NEVER default to 'fixed' (/shop); channeled to auction (/bidding) + Band
+    assert resolve_storefront_sale_mode(brand="Nike", price_krw=29_000) == "auction"
+    assert (
+        resolve_storefront_sale_mode(brand="Nike", price_krw=29_000, band_only=True) == "band_only"
+    )
 
     p = PulsePayload(
         idempotency_key="sold-1",

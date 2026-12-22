@@ -57,6 +57,7 @@ export async function mountExecutivePanel(container, storeId, signal) {
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-primary" id="savePaidUpBtn">UP 잔여량 저장</button>
           <button type="button" class="btn btn-emerald" id="downloadTaxXlsxBtn">📊 세무사 4시트 엑셀</button>
+          <button type="button" class="btn btn-ghost" id="rollbackMarkdownBtn">↩️ 마크다운 24h 롤백</button>
         </div>
       </div>
 
@@ -115,6 +116,25 @@ export async function mountExecutivePanel(container, storeId, signal) {
         if (statusEl) statusEl.textContent = "✅ 세무사 4시트 엑셀 다운로드 완료";
       } catch (err) {
         if (statusEl) statusEl.textContent = `❌ 엑셀 다운로드 실패: ${err?.message || err}`;
+      }
+    });
+  }
+
+  const rollbackBtn = container.querySelector("#rollbackMarkdownBtn");
+  if (rollbackBtn) {
+    rollbackBtn.addEventListener("click", async () => {
+      try {
+        const res = await client.apiFetch(
+          `/api/stores/${encodeURIComponent(storeId)}/ai/auto-markdown/rollback`,
+          { method: "POST" },
+        );
+        if (statusEl) {
+          statusEl.textContent = res?.ok
+            ? `✅ 마크다운 롤백 완료 (${res.restored_count || 0}건 복원)`
+            : `ℹ️ ${res?.error || "롤백 대상 없음"}`;
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `❌ 롤백 실패: ${err?.message || err}`;
       }
     });
   }

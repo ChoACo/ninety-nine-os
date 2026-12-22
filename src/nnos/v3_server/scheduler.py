@@ -61,6 +61,7 @@ class MaintenanceScheduler:
         self._last_backup_attempt_mono: float = 0.0
         self._last_backup_summary: dict[str, Any] | None = None
         self._last_archive_summary: dict[str, Any] | None = None
+        self._last_briefing_slots: dict[str, str] = {}
         self._state_path = self._settings.state_dir / "scheduler_state.json"
         self._load_state()
 
@@ -75,6 +76,10 @@ class MaintenanceScheduler:
                     self._last_backup_summary = raw["last_backup_summary"]
                 if isinstance(raw.get("last_archive_summary"), dict):
                     self._last_archive_summary = raw["last_archive_summary"]
+                if isinstance(raw.get("last_briefing_slots"), dict):
+                    self._last_briefing_slots = {
+                        str(k): str(v) for k, v in raw["last_briefing_slots"].items()
+                    }
         except Exception as exc:
             logger.debug("Failed loading scheduler state: %s", exc)
 
@@ -85,6 +90,7 @@ class MaintenanceScheduler:
                 "last_backup_date": self._last_backup_date,
                 "last_backup_summary": self._last_backup_summary,
                 "last_archive_summary": self._last_archive_summary,
+                "last_briefing_slots": self._last_briefing_slots,
             }
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -230,26 +236,81 @@ class MaintenanceScheduler:
             "retention_days": self._settings.backup_retention_days,
         }
 
+    def _maybe_dispatch_scheduled_briefing(self, now: datetime) -> None:
+        """Dispatch 08:30 morning / 21:30 closing / Sunday 22:00 weekly_picking briefings."""
+        from nnos.services.cfo_service import compute_store_pnl
+        from nnos.services.executive_briefing import build_executive_briefing, should_deliver_push
+
+        if not should_deliver_push(severity="INFO", now=now):
+            return
+
+        slot: str | None = None
+        slot_key = now.strftime("%Y-%m-%d")
+        if now.hour == 8 and 30 <= now.minute < 40:
+            slot = "morning"
+        elif now.hour == 21 and 30 <= now.minute < 40:
+            slot = "closing"
+        elif now.weekday() == 6 and now.hour == 22 and 0 <= now.minute < 15:
+            slot = "weekly_picking"
+            iso = now.isocalendar()
+            slot_key = f"{iso.year}-W{iso.week:02d}"
+
+        if slot is None or self._last_briefing_slots.get(slot) == slot_key:
+            return
+
+        period = now.strftime("%Y-%m")
+        store_id = "ninety_nine" if "ninety_nine" in self._settings.stores else next(
+            iter(self._settings.stores), ""
+        )
+        if not store_id:
+            return
+        store_db = self._db_registry.get(store_id)
+        if not store_db.exists():
+            return
+        with store_db.read_conn() as conn:
+            pnl = compute_store_pnl(conn, store_id=store_id, period_month=period)
+        brief = build_executive_briefing(
+            slot=slot,
+            pnl=pnl,
+            bunjang_up_credits={},
+            now=now,
+        )
+        self._notifications.record(
+            level="info",
+            category=f"briefing_{slot}",
+            title=str(brief["headline"]),
+            message=(
+                f"매출 {pnl.gross_revenue_krw:,}원 · 공헌이익 {pnl.contribution_margin_krw:,}원 · "
+                f"30일+체류 {pnl.stale_30d_ratio_pct:.1f}%"
+            ),
+        )
+        self._last_briefing_slots[slot] = slot_key
+        self._save_state()
+
     def _loop(self) -> None:
         while not self._stop_event.wait(self._tick_sec):
             try:
                 self._rate_limiter.prune()
                 now = datetime.now(KST)
                 today = now.strftime("%Y-%m-%d")
-                if (
-                    not self._settings.dry_run
-                    and now.hour == 4
-                    and self._last_backup_date != today
-                    and not is_damine_lockout_window(now)
+                if not self._settings.dry_run and not is_damine_lockout_window(now):
+                    self._maybe_dispatch_scheduled_briefing(now)
+                backup_due = (
+                    (now.hour in {4, 10, 16, 22} and now.minute < 10)
                     and (
                         self._last_backup_attempt_mono == 0.0
-                        or (time.monotonic() - self._last_backup_attempt_mono) >= 600.0
+                        or (time.monotonic() - self._last_backup_attempt_mono) >= 18_000.0
                     )
+                )
+                if (
+                    not self._settings.dry_run
+                    and backup_due
+                    and not is_damine_lockout_window(now)
                 ):
                     self._last_backup_attempt_mono = time.monotonic()
                     backup_res = self.run_all_backups_now()
                     if backup_res.get("ok"):
-                        if self._settings.archive_mirror_dir is not None:
+                        if now.hour == 4 and self._settings.archive_mirror_dir is not None:
                             self.run_cold_archive_now()
                         self._last_backup_date = today
                         self._save_state()

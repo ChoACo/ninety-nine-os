@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 from nnos.domain.entities import KST, kst_now
@@ -34,6 +35,7 @@ DEFAULT_AUTO_MARKDOWN_POLICY: dict[str, Any] = {
     "today_approved_count": 0,
     "last_run_at": "",
     "last_summary": "",
+    "recent_batches": [],
 }
 
 
@@ -105,10 +107,11 @@ def update_auto_markdown_policy(
 
 
 def _compute_bep_floor_krw(sku: Any) -> int:
-    """Compute Q22/Q49/Q82 1kg=5,000 KRW + loss + fee Break-Even floor for L1 markdown."""
+    """Compute Q22/Q49/Q82 1kg=5,000 KRW + loss + shipping + fee Break-Even floor for L1."""
     sourcing_cost = int(getattr(sku, "sourcing_cost_krw", 0) or 0)
     attrs = getattr(sku, "attributes", None) or {}
     weight_kg = float(attrs.get("estimated_weight_kg") or 0.5)
+    shipping_included = bool(attrs.get("shipping_included", False))
     try:
         from nnos_shared.cost_policy import calculate_break_even_price
 
@@ -116,12 +119,13 @@ def _compute_bep_floor_krw(sku: Any) -> int:
             sourcing_cost_krw=sourcing_cost if sourcing_cost > 0 else None,
             weight_kg=weight_kg,
             channel="bunjang",
-            shipping_included=False,
+            shipping_included=shipping_included,
         )
         return bep.floor_price_krw
     except ImportError:
         base = sourcing_cost if sourcing_cost > 0 else int(round(weight_kg * 5_000 * 1.10))
-        return max(3_000, int(((int(base / 0.965) + 99) // 100) * 100))
+        ship = 3_500 if shipping_included else 0
+        return max(3_000, int(((int((base + ship) / 0.965) + 99) // 100) * 100))
 
 
 def run_guardrailed_auto_markdown(
@@ -189,12 +193,15 @@ def run_guardrailed_auto_markdown(
     pending = prop_repo.list_proposals("PENDING")
 
     approved_ids: list[str] = []
+    batch_changes: list[dict[str, Any]] = []
+    band_liquidation_sku_ids: list[str] = []
     skipped_high_end = 0
     skipped_off_season = 0
     skipped_cap = 0
     consecutive_failures = int(policy.get("consecutive_failures") or 0)
     kill_tripped = False
     high_end_threshold = int(policy.get("high_end_price_threshold_krw") or 70_000)
+    max_cum_pct = float(policy.get("max_cumulative_discount_pct") or 40.0)
 
     for prop in pending:
         if len(approved_ids) >= remaining or kill_tripped:
@@ -232,6 +239,15 @@ def run_guardrailed_auto_markdown(
             skipped_cap += 1
             continue
 
+        initial_price = int(
+            (sku.attributes or {}).get("initial_list_price_krw") or current_price
+        )
+        if initial_price > 0:
+            cum_discount_pct = ((initial_price - proposed_price) / initial_price) * 100.0
+            if cum_discount_pct > max_cum_pct + 0.05:
+                skipped_cap += 1
+                continue
+
         min_floor = max(
             OptimizationAdvisor._minimum_price_for_sku(sku, tier),
             _compute_bep_floor_krw(sku),
@@ -243,6 +259,23 @@ def run_guardrailed_auto_markdown(
         try:
             approve_fn(prop.proposal_id, apply_immediately=False)
             approved_ids.append(prop.proposal_id)
+            batch_changes.append(
+                {
+                    "proposal_id": prop.proposal_id,
+                    "sku_id": sku.sku_id,
+                    "previous_price_krw": current_price,
+                    "new_price_krw": proposed_price,
+                }
+            )
+            if proposed_price <= 20_000:
+                created_raw = str(getattr(sku, "created_at", "") or "")
+                try:
+                    created_dt = datetime.fromisoformat(created_raw)
+                    age_days = (ref - created_dt.astimezone(KST)).days
+                except Exception:
+                    age_days = 0
+                if age_days >= 21:
+                    band_liquidation_sku_ids.append(sku.sku_id)
             consecutive_failures = 0
         except Exception as exc:
             consecutive_failures += 1
@@ -252,6 +285,19 @@ def run_guardrailed_auto_markdown(
                 logger.warning("Auto-markdown kill-switch tripped after 3 consecutive failures")
 
     now_iso = ref.isoformat(timespec="seconds")
+    batch_id = f"md_{uuid.uuid4().hex[:10]}" if batch_changes else ""
+    recent_batches = list(policy.get("recent_batches") or [])
+    if batch_changes:
+        recent_batches.insert(
+            0,
+            {
+                "batch_id": batch_id,
+                "applied_at": now_iso,
+                "rolled_back": False,
+                "items": batch_changes,
+            },
+        )
+        recent_batches = recent_batches[:10]
     new_today_count = already_today + len(approved_ids)
     daily_max = policy["max_daily_count"]
     summary = (
@@ -265,6 +311,7 @@ def run_guardrailed_auto_markdown(
     policy["kill_switch_tripped"] = kill_tripped
     policy["last_run_at"] = now_iso
     policy["last_summary"] = summary
+    policy["recent_batches"] = recent_batches
 
     CheckpointRepository(db).upsert_checkpoint(
         AUTO_MARKDOWN_CHECKPOINT_KEY,
@@ -276,8 +323,10 @@ def run_guardrailed_auto_markdown(
     )
     return {
         "enabled": True,
+        "batch_id": batch_id,
         "approved_count": len(approved_ids),
         "approved_proposal_ids": approved_ids,
+        "band_liquidation_sku_ids": band_liquidation_sku_ids,
         "skipped_high_end": skipped_high_end,
         "skipped_off_season": skipped_off_season,
         "skipped_cap": skipped_cap,
@@ -287,10 +336,80 @@ def run_guardrailed_auto_markdown(
     }
 
 
+def rollback_auto_markdown_batch(
+    db: LedgerDatabase,
+    *,
+    batch_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """One-click rollback of an auto-markdown batch applied within the last 24 hours."""
+    ref = (now or kst_now()).astimezone(KST)
+    policy = get_auto_markdown_policy(db, now=ref)
+    recent_batches = list(policy.get("recent_batches") or [])
+    target: dict[str, Any] | None = None
+    for b in recent_batches:
+        if not isinstance(b, dict) or b.get("rolled_back"):
+            continue
+        if batch_id and b.get("batch_id") != batch_id:
+            continue
+        target = b
+        break
+    if target is None:
+        return {
+            "ok": False,
+            "restored_count": 0,
+            "error": "롤백 가능한 최근 마크다운 배치가 없습니다.",
+        }
+
+    try:
+        applied_dt = datetime.fromisoformat(str(target.get("applied_at") or ""))
+        if ref - applied_dt.astimezone(KST) > timedelta(hours=24):
+            return {
+                "ok": False,
+                "restored_count": 0,
+                "error": "24시간이 경과한 배치는 자동 롤백할 수 없습니다.",
+            }
+    except Exception:
+        pass
+
+    restored_ids: list[str] = []
+    now_iso = ref.isoformat(timespec="seconds")
+    with db.transaction() as conn:
+        for item in target.get("items") or []:
+            sku_id = str(item.get("sku_id") or "").strip()
+            prev_price = int(item.get("previous_price_krw") or 0)
+            if not sku_id or prev_price <= 0:
+                continue
+            conn.execute(
+                "UPDATE skus SET base_list_price_krw = ?, updated_at = ? WHERE sku_id = ?;",
+                (prev_price, now_iso, sku_id),
+            )
+            restored_ids.append(sku_id)
+
+    target["rolled_back"] = True
+    target["rolled_back_at"] = now_iso
+    policy["recent_batches"] = recent_batches
+    CheckpointRepository(db).upsert_checkpoint(
+        AUTO_MARKDOWN_CHECKPOINT_KEY,
+        status=SchedulerTaskStatus.SUCCEEDED,
+        last_planned_for_date=str(policy.get("last_run_date") or ""),
+        last_started_at=now_iso,
+        last_succeeded_at=now_iso,
+        detail=policy,
+    )
+    return {
+        "ok": True,
+        "batch_id": str(target.get("batch_id") or ""),
+        "restored_count": len(restored_ids),
+        "restored_sku_ids": restored_ids,
+    }
+
+
 __all__ = [
     "AUTO_MARKDOWN_CHECKPOINT_KEY",
     "DEFAULT_AUTO_MARKDOWN_POLICY",
     "get_auto_markdown_policy",
+    "rollback_auto_markdown_batch",
     "run_guardrailed_auto_markdown",
     "update_auto_markdown_policy",
 ]

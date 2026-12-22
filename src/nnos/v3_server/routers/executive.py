@@ -119,9 +119,51 @@ def get_executive_briefing(
             period_month=period,
             monthly_fixed_cost_krw=monthly_fixed_cost_krw,
         )
+        pending_l2 = 0
+        sold_locks_24h = 0
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM optimization_proposals WHERE status = 'PENDING';"
+            ).fetchone()
+            if row is not None:
+                pending_l2 += int(row["cnt"] or 0)
+        except Exception:
+            pass
+        try:
+            cutoff_24h = (datetime.now(KST) - timedelta(hours=24)).isoformat(timespec="seconds")
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM skus WHERE state = 'SOLD' AND sold_at >= ?;",
+                (cutoff_24h,),
+            ).fetchone()
+            if row is not None:
+                sold_locks_24h = int(row["cnt"] or 0)
+        except Exception:
+            pass
+        markdowns_today = 0
+        try:
+            row = conn.execute(
+                "SELECT detail_json FROM scheduler_checkpoints "
+                "WHERE task_key = 'bunjang_auto_markdown_policy' LIMIT 1;"
+            ).fetchone()
+            if row is not None and row["detail_json"]:
+                import json
+
+                detail = json.loads(str(row["detail_json"]))
+                if str(detail.get("last_run_date") or "") == datetime.now(KST).date().isoformat():
+                    markdowns_today = int(detail.get("today_approved_count") or 0)
+        except Exception:
+            pass
+
+    up_state = _get_up_state(request)
     briefing = build_executive_briefing(
         slot=slot,
         pnl=pnl,
-        bunjang_up_credits=_get_up_state(request),
+        bunjang_up_credits=up_state,
+        l1_actions_summary={
+            "markdowns": markdowns_today,
+            "sold_locks": sold_locks_24h,
+            "free_ups": int(up_state.get("free_used_today") or 0),
+        },
+        pending_l2_count=pending_l2,
     )
     return {"ok": True, "briefing": briefing}

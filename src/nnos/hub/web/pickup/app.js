@@ -292,6 +292,22 @@ initBackNav({ toastHost });
 attachPullToRefresh(document.querySelector(".page-body"), () =>
   refreshActiveSessionOrPickup(),
 );
+
+export function showShipmentHoldBanner(detail = "결제 취소/환불이 감지되었습니다. 출고를 즉시 보류하세요.") {
+  const existing = document.getElementById("shipmentHoldBanner");
+  if (existing) {
+    existing.textContent = `🚨 [출고 보류] ${detail}`;
+    return;
+  }
+  const banner = document.createElement("div");
+  banner.id = "shipmentHoldBanner";
+  banner.setAttribute("role", "alert");
+  banner.style.cssText =
+    "background:#b91c1c;color:#fff;padding:10px 14px;font-weight:700;font-size:13px;text-align:center;";
+  banner.textContent = `🚨 [출고 보류] ${detail}`;
+  document.body.prepend(banner);
+}
+
 void bootstrap(gatePromise);
 void gatePromise.then((allowed) => {
   if (!allowed) return;

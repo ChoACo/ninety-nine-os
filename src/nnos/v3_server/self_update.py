@@ -53,8 +53,23 @@ def _repo_root() -> Path:
     return here.parents[3]
 
 
-def _default_update_branch() -> str:
-    return os.getenv("NNOS_UPDATE_BRANCH", "main").strip() or "main"
+def _default_update_branch(repo: Path | None = None) -> str:
+    explicit = os.getenv("NNOS_UPDATE_BRANCH", "").strip()
+    if explicit:
+        return explicit
+    if repo is not None:
+        head_file = repo / ".git" / "HEAD"
+        if head_file.is_file():
+            try:
+                raw = head_file.read_text(encoding="utf-8").strip()
+                prefix = "ref: refs/heads/"
+                if raw.startswith(prefix):
+                    branch = raw[len(prefix) :].strip()
+                    if branch:
+                        return branch
+            except OSError:
+                pass
+    return "main"
 
 
 def _run(
@@ -142,7 +157,8 @@ def run_v3_self_update(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Pull latest v3 code, verify imports (auto-rollback on error), and restart."""
-    clean_branch = str(branch or _default_update_branch()).strip()
+    repo = _repo_root()
+    clean_branch = str(branch or _default_update_branch(repo)).strip()
     if not clean_branch or clean_branch.startswith("-") or not re.fullmatch(
         r"[A-Za-z0-9._/-]{1,64}", clean_branch
     ):
@@ -160,7 +176,6 @@ def run_v3_self_update(
                 "updated": False,
                 "error": "다미네 9시/22시 마감 보호 구간에는 자동 업데이트 재기동을 차단합니다.",
             }
-    repo = _repo_root()
     if dry_run:
         return {
             "ok": True,

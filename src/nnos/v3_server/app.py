@@ -106,25 +106,28 @@ def _forward_storefront_pulse_async(ev: Any) -> None:
     )
 
     def _send() -> None:
-        from nnos.channels.storefront.pulse_emitter import PulsePayload, emit_storefront_pulse
+        from nnos.channels.storefront.pulse_emitter import (
+            PulseOutboxStore,
+            PulsePayload,
+        )
 
-        emit_storefront_pulse(
-            base_url=vintage_url,
-            hmac_secret=hmac_secret,
-            payload=PulsePayload(
-                idempotency_key=idem,
-                event_type=pulse_type,
-                channel_label=str(data.get("channel_label") or default_channel),
-                title=title,
-                brand=str(data["brand"]) if data.get("brand") else None,
-                price_krw=(
-                    int(data["price_krw"]) if isinstance(data.get("price_krw"), int) else None
-                ),
-                discount_pct=(
-                    int(data["discount_pct"]) if isinstance(data.get("discount_pct"), int) else None
-                ),
+        pulse = PulsePayload(
+            idempotency_key=idem,
+            event_type=pulse_type,
+            channel_label=str(data.get("channel_label") or default_channel),
+            title=title,
+            brand=str(data["brand"]) if data.get("brand") else None,
+            price_krw=(
+                int(data["price_krw"]) if isinstance(data.get("price_krw"), int) else None
+            ),
+            discount_pct=(
+                int(data["discount_pct"]) if isinstance(data.get("discount_pct"), int) else None
             ),
         )
+        state_dir = Path(os.getenv("NNOS_STATE_DIR", "") or Path.home() / ".nnos_state")
+        outbox = PulseOutboxStore(state_dir / "pulse_outbox.sqlite3")
+        outbox.enqueue(pulse)
+        outbox.drain_due(base_url=vintage_url, hmac_secret=hmac_secret, limit=10)
 
     threading.Thread(target=_send, name="nnos-pulse-emit", daemon=True).start()
 

@@ -13,6 +13,7 @@ from nnos.domain.entities import KST, kst_now, kst_now_iso
 from nnos.domain.enums import SkuState
 from nnos.intelligence.auto_markdown import (
     get_auto_markdown_policy,
+    rollback_auto_markdown_batch,
     run_guardrailed_auto_markdown,
     update_auto_markdown_policy,
 )
@@ -681,6 +682,26 @@ def pwa_ai_run_auto_markdown(store_id: str, request: Request) -> dict[str, Any]:
         request, store_id, "auto_markdown_run", {"approved_count": res.get("approved_count", 0)}
     )
     return {"ok": True, "store_id": store_id, **res}
+
+
+@router.post(
+    "/api/stores/{store_id}/ai/auto-markdown/rollback",
+    dependencies=[Depends(verify_admin_token)],
+)
+def pwa_ai_rollback_auto_markdown(
+    store_id: str,
+    request: Request,
+    batch_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    db = _get_store_db(request, store_id)
+    res = dict(call_daemon(lambda: rollback_auto_markdown_batch(db, batch_id=batch_id)))
+    _emit_optimization_changed(
+        request,
+        store_id,
+        "auto_markdown_rollback",
+        {"restored_count": res.get("restored_count", 0)},
+    )
+    return {"store_id": store_id, **res}
 
 
 @router.get(
